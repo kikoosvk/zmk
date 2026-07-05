@@ -160,6 +160,35 @@ int peripheral_slot_index_for_conn(struct bt_conn *conn) {
     return -EINVAL;
 }
 
+static bool peripheral_event_source_for_conn(struct bt_conn *conn, uint8_t *source) {
+    int idx = peripheral_slot_index_for_conn(conn);
+    if (idx < 0) {
+        LOG_WRN("Dropping split peripheral event for unknown connection (%d)", idx);
+        return false;
+    }
+
+    *source = (uint8_t)idx;
+    return true;
+}
+
+static bool submit_peripheral_event(struct bt_conn *conn,
+                                    struct zmk_split_transport_peripheral_event event) {
+    uint8_t source;
+    if (!peripheral_event_source_for_conn(conn, &source)) {
+        return false;
+    }
+
+    struct peripheral_event_wrapper event_wrapper = {
+        .source = source,
+        .event = event,
+    };
+
+    k_msgq_put(&peripheral_event_msgq, &event_wrapper, K_NO_WAIT);
+    k_work_submit(&peripheral_event_work);
+
+    return true;
+}
+
 struct peripheral_slot *peripheral_slot_for_conn(struct bt_conn *conn) {
     int idx = peripheral_slot_index_for_conn(conn);
     if (idx < 0) {
@@ -286,16 +315,13 @@ static uint8_t split_central_sensor_notify_func(struct bt_conn *conn,
         return BT_GATT_ITER_STOP;
     }
 
-    struct peripheral_event_wrapper event_wrapper = {
-        .source = peripheral_slot_index_for_conn(conn),
-        .event = {.type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_SENSOR_EVENT,
+    submit_peripheral_event(
+        conn, (struct zmk_split_transport_peripheral_event){
+                  .type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_SENSOR_EVENT,
                   .data = {.sensor_event = {
                                .channel_data = sensor_event.channel_data[0],
                                .sensor_index = sensor_event.sensor_index,
-                           }}}};
-
-    k_msgq_put(&peripheral_event_msgq, &event_wrapper, K_NO_WAIT);
-    k_work_submit(&peripheral_event_work);
+                           }}});
 
     return BT_GATT_ITER_CONTINUE;
 }
@@ -324,19 +350,16 @@ static uint8_t peripheral_input_event_notify_cb(struct bt_conn *conn,
 
     for (size_t i = 0; i < ARRAY_SIZE(peripheral_input_slots); i++) {
         if (&peripheral_input_slots[i].sub == params) {
-            struct peripheral_event_wrapper event_wrapper = {
-                .source = peripheral_slot_index_for_conn(conn),
-                .event = {.type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_INPUT_EVENT,
+            submit_peripheral_event(
+                conn, (struct zmk_split_transport_peripheral_event){
+                          .type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_INPUT_EVENT,
                           .data = {.input_event = {
                                        .reg = peripheral_input_slots[i].reg,
                                        .sync = payload.sync,
                                        .code = payload.code,
                                        .type = payload.type,
                                        .value = payload.value,
-                                   }}}};
-
-            k_msgq_put(&peripheral_event_msgq, &event_wrapper, K_NO_WAIT);
-            k_work_submit(&peripheral_event_work);
+                                   }}});
             break;
         }
     }
@@ -375,15 +398,14 @@ static uint8_t split_central_notify_func(struct bt_conn *conn,
             if (slot->changed_positions[i] & BIT(j)) {
                 uint32_t position = (i * 8) + j;
                 bool pressed = slot->position_state[i] & BIT(j);
-                struct peripheral_event_wrapper ev = {
-                    .source = peripheral_slot_index_for_conn(conn),
-                    .event = {.type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT,
+                submit_peripheral_event(
+                    conn, (struct zmk_split_transport_peripheral_event){
+                              .type =
+                                  ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT,
                               .data = {.key_position_event = {
                                            .position = position,
                                            .pressed = pressed,
-                                       }}}};
-                k_msgq_put(&peripheral_event_msgq, &ev, K_NO_WAIT);
-                k_work_submit(&peripheral_event_work);
+                                       }}});
             }
         }
     }
@@ -418,15 +440,12 @@ static uint8_t split_central_battery_level_notify_func(struct bt_conn *conn,
     uint8_t battery_level = ((uint8_t *)data)[0];
     LOG_DBG("Battery level: %u", battery_level);
 
-    struct peripheral_event_wrapper ev = {
-        .source = peripheral_slot_index_for_conn(conn),
-        .event = {.type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_BATTERY_EVENT,
+    submit_peripheral_event(
+        conn, (struct zmk_split_transport_peripheral_event){
+                  .type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_BATTERY_EVENT,
                   .data = {.battery_event = {
                                .level = battery_level,
-                           }}}};
-
-    k_msgq_put(&peripheral_event_msgq, &ev, K_NO_WAIT);
-    k_work_submit(&peripheral_event_work);
+                           }}});
 
     return BT_GATT_ITER_CONTINUE;
 }
@@ -462,15 +481,12 @@ static uint8_t split_central_battery_level_read_func(struct bt_conn *conn, uint8
 
     LOG_DBG("Battery level: %u", battery_level);
 
-    struct peripheral_event_wrapper ev = {
-        .source = peripheral_slot_index_for_conn(conn),
-        .event = {.type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_BATTERY_EVENT,
+    submit_peripheral_event(
+        conn, (struct zmk_split_transport_peripheral_event){
+                  .type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_BATTERY_EVENT,
                   .data = {.battery_event = {
                                .level = battery_level,
-                           }}}};
-
-    k_msgq_put(&peripheral_event_msgq, &ev, K_NO_WAIT);
-    k_work_submit(&peripheral_event_work);
+                           }}});
 
     return BT_GATT_ITER_CONTINUE;
 }
@@ -957,15 +973,12 @@ static void split_central_disconnected(struct bt_conn *conn, uint8_t reason) {
     LOG_DBG("Disconnected: %s (reason %d)", addr, reason);
 
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
-    struct peripheral_event_wrapper ev = {
-        .source = peripheral_slot_index_for_conn(conn),
-        .event = {.type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_BATTERY_EVENT,
+    submit_peripheral_event(
+        conn, (struct zmk_split_transport_peripheral_event){
+                  .type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_BATTERY_EVENT,
                   .data = {.battery_event = {
                                .level = 0,
-                           }}}};
-
-    k_msgq_put(&peripheral_event_msgq, &ev, K_NO_WAIT);
-    k_work_submit(&peripheral_event_work);
+                           }}});
 #endif // IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
 
 #if IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)

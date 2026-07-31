@@ -13,6 +13,7 @@
 #include <zephyr/bluetooth/gatt.h>
 #include <zephyr/bluetooth/hci.h>
 #include <zephyr/settings/settings.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/sys/byteorder.h>
 
 #include <zephyr/logging/log.h>
@@ -60,8 +61,12 @@ struct peripheral_slot {
     uint16_t update_hid_indicators;
 #endif // IS_ENABLED(CONFIG_ZMK_SPLIT_PERIPHERAL_HID_INDICATORS)
     uint16_t selected_physical_layout_handle;
+    // Latest physical state received from the peripheral.
     uint8_t position_state[POSITION_STATE_DATA_LEN];
+    // State successfully delivered to the ZMK event system.
+    uint8_t delivered_position_state[POSITION_STATE_DATA_LEN];
     uint8_t changed_positions[POSITION_STATE_DATA_LEN];
+    atomic_t position_event_overflow;
 };
 
 #if IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)
@@ -175,11 +180,11 @@ static bool peripheral_event_source_for_conn(struct bt_conn *conn, uint8_t *sour
     return true;
 }
 
-static bool submit_peripheral_event(struct bt_conn *conn,
-                                    struct zmk_split_transport_peripheral_event event) {
+static int submit_peripheral_event(struct bt_conn *conn,
+                                   struct zmk_split_transport_peripheral_event event) {
     uint8_t source;
     if (!peripheral_event_source_for_conn(conn, &source)) {
-        return false;
+        return -EINVAL;
     }
 
     struct peripheral_event_wrapper event_wrapper = {
@@ -190,7 +195,7 @@ static bool submit_peripheral_event(struct bt_conn *conn,
     int err = k_msgq_put(&peripheral_event_msgq, &event_wrapper, K_NO_WAIT);
     if (err < 0) {
         LOG_WRN("Failed to queue split peripheral event type %d (%d)", event.type, err);
-        return false;
+        return err;
     }
 
     err = k_work_submit(&peripheral_event_work);
@@ -198,7 +203,7 @@ static bool submit_peripheral_event(struct bt_conn *conn,
         LOG_WRN("Failed to submit split peripheral event work (%d)", err);
     }
 
-    return true;
+    return 0;
 }
 
 struct peripheral_slot *peripheral_slot_for_conn(struct bt_conn *conn) {
@@ -223,10 +228,10 @@ int release_peripheral_slot(int index) {
 
     LOG_DBG("Releasing peripheral slot at %d", index);
 
-    // Raise events releasing any active positions from this peripheral
+    // Release positions delivered to ZMK, regardless of the latest physical bitmap.
     for (int i = 0; i < POSITION_STATE_DATA_LEN; i++) {
         for (int j = 0; j < 8; j++) {
-            if (slot->position_state[i] & BIT(j)) {
+            if (slot->delivered_position_state[i] & BIT(j)) {
                 uint32_t position = (i * 8) + j;
                 dispatch_peripheral_event(
                     (uint8_t)index,
@@ -248,8 +253,10 @@ int release_peripheral_slot(int index) {
 
     for (int i = 0; i < POSITION_STATE_DATA_LEN; i++) {
         slot->position_state[i] = 0U;
+        slot->delivered_position_state[i] = 0U;
         slot->changed_positions[i] = 0U;
     }
+    atomic_clear(&slot->position_event_overflow);
 
     // Clean up previously discovered handles;
     slot->subscribe_params.value_handle = 0;
@@ -403,12 +410,13 @@ static uint8_t split_central_notify_func(struct bt_conn *conn,
     }
     LOG_HEXDUMP_DBG(slot->position_state, POSITION_STATE_DATA_LEN, "data");
 
-    for (int i = 0; i < POSITION_STATE_DATA_LEN; i++) {
+    bool overflowed = false;
+    for (int i = 0; i < POSITION_STATE_DATA_LEN && !overflowed; i++) {
         for (int j = 0; j < 8; j++) {
             if (slot->changed_positions[i] & BIT(j)) {
                 uint32_t position = (i * 8) + j;
                 bool pressed = slot->position_state[i] & BIT(j);
-                submit_peripheral_event(
+                int err = submit_peripheral_event(
                     conn, (struct zmk_split_transport_peripheral_event){
                               .type =
                                   ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT,
@@ -416,7 +424,21 @@ static uint8_t split_central_notify_func(struct bt_conn *conn,
                                            .position = position,
                                            .pressed = pressed,
                                        }}});
+                if (err == -ENOMSG) {
+                    // Stop queueing this snapshot. The worker will first drain accepted
+                    // transitions, then reconcile every remaining bit to the latest state.
+                    atomic_set(&slot->position_event_overflow, 1);
+                    overflowed = true;
+                    break;
+                }
             }
+        }
+    }
+
+    if (overflowed) {
+        int err = k_work_submit(&peripheral_event_work);
+        if (err < 0) {
+            LOG_WRN("Failed to submit split position reconciliation work (%d)", err);
         }
     }
 
@@ -1318,7 +1340,45 @@ static int dispatch_peripheral_event(uint8_t source,
                 source, err);
     }
 
+    if (err >= 0 && source < ARRAY_SIZE(peripherals) &&
+        event.type == ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT) {
+        uint32_t position = event.data.key_position_event.position;
+        if (position < POSITION_STATE_DATA_LEN * 8) {
+            WRITE_BIT(peripherals[source].delivered_position_state[position / 8], position % 8,
+                      event.data.key_position_event.pressed);
+        }
+    }
+
     return err;
+}
+
+static void reconcile_overflowed_position_events(void) {
+    for (uint8_t source = 0; source < ARRAY_SIZE(peripherals); source++) {
+        struct peripheral_slot *slot = &peripherals[source];
+        if (!atomic_clear(&slot->position_event_overflow) ||
+            slot->state == PERIPHERAL_SLOT_STATE_OPEN) {
+            continue;
+        }
+
+        LOG_WRN("Reconciling split position state after event queue overflow for source %u",
+                source);
+
+        for (int i = 0; i < POSITION_STATE_DATA_LEN; i++) {
+            uint8_t changed = slot->position_state[i] ^ slot->delivered_position_state[i];
+            for (int j = 0; j < 8; j++) {
+                if (changed & BIT(j)) {
+                    dispatch_peripheral_event(
+                        source, (struct zmk_split_transport_peripheral_event){
+                                    .type =
+                                        ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT,
+                                    .data = {.key_position_event = {
+                                                 .position = (i * 8) + j,
+                                                 .pressed = slot->position_state[i] & BIT(j),
+                                             }}});
+                }
+            }
+        }
+    }
 }
 
 static void drain_peripheral_event_queue(void) {
@@ -1327,6 +1387,8 @@ static void drain_peripheral_event_queue(void) {
         LOG_DBG("Trigger key position state change of type %d", ev.event.type);
         dispatch_peripheral_event(ev.source, ev.event);
     }
+
+    reconcile_overflowed_position_events();
 }
 
 static void notify_transport_status(void) {

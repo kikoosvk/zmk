@@ -966,7 +966,19 @@ static void split_central_connected(struct bt_conn *conn, uint8_t conn_err) {
 
 static void split_central_disconnected(struct bt_conn *conn, uint8_t reason) {
     char addr[BT_ADDR_LE_STR_LEN];
+    struct bt_conn_info info;
     int err;
+
+    err = bt_conn_get_info(conn, &info);
+    if (err < 0) {
+        LOG_WRN("Failed to get disconnected connection info (%d)", err);
+        return;
+    }
+
+    if (info.role != BT_CONN_ROLE_CENTRAL) {
+        LOG_DBG("Skipping disconnected connection for role %d", info.role);
+        return;
+    }
 
     bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
 

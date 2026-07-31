@@ -4,12 +4,12 @@ manifest:
       url-base: https://github.com/zephyrproject-rtos
     - name: zmkfirmware
       url-base: https://github.com/zmkfirmware
-    - name: petejohanson
-      url-base: https://github.com/petejohanson
+    - name: kikoosvk
+      url-base: https://github.com/kikoosvk
   projects:
     - name: zephyr
-      remote: petejohanson
-      revision: v4.4.1+zmk-fixes
+      remote: kikoosvk
+      revision: 93f4fafa1b5990c27c639d63dc64fe8bee8e1b4b
       clone-depth: 1
       import:
         name-blocklist:

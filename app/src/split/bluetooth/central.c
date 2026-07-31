@@ -150,6 +150,10 @@ void peripheral_event_work_callback(struct k_work *work);
 
 K_WORK_DEFINE(peripheral_event_work, peripheral_event_work_callback);
 
+static int dispatch_peripheral_event(uint8_t source,
+                                     struct zmk_split_transport_peripheral_event event);
+static void drain_peripheral_event_queue(void);
+
 int peripheral_slot_index_for_conn(struct bt_conn *conn) {
     for (int i = 0; i < ZMK_SPLIT_BLE_PERIPHERAL_COUNT; i++) {
         if (peripherals[i].conn == conn) {
@@ -183,8 +187,16 @@ static bool submit_peripheral_event(struct bt_conn *conn,
         .event = event,
     };
 
-    k_msgq_put(&peripheral_event_msgq, &event_wrapper, K_NO_WAIT);
-    k_work_submit(&peripheral_event_work);
+    int err = k_msgq_put(&peripheral_event_msgq, &event_wrapper, K_NO_WAIT);
+    if (err < 0) {
+        LOG_WRN("Failed to queue split peripheral event type %d (%d)", event.type, err);
+        return false;
+    }
+
+    err = k_work_submit(&peripheral_event_work);
+    if (err < 0) {
+        LOG_WRN("Failed to submit split peripheral event work (%d)", err);
+    }
 
     return true;
 }
@@ -211,30 +223,28 @@ int release_peripheral_slot(int index) {
 
     LOG_DBG("Releasing peripheral slot at %d", index);
 
-    if (slot->conn != NULL) {
-        bt_conn_unref(slot->conn);
-        slot->conn = NULL;
-    }
-    slot->state = PERIPHERAL_SLOT_STATE_OPEN;
-
     // Raise events releasing any active positions from this peripheral
     for (int i = 0; i < POSITION_STATE_DATA_LEN; i++) {
         for (int j = 0; j < 8; j++) {
             if (slot->position_state[i] & BIT(j)) {
                 uint32_t position = (i * 8) + j;
-                struct peripheral_event_wrapper ev = {
-                    .source = index,
-                    .event = {.type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT,
-                              .data = {.key_position_event = {
-                                           .position = position,
-                                           .pressed = false,
-                                       }}}};
-
-                k_msgq_put(&peripheral_event_msgq, &ev, K_NO_WAIT);
-                k_work_submit(&peripheral_event_work);
+                dispatch_peripheral_event(
+                    (uint8_t)index,
+                    (struct zmk_split_transport_peripheral_event){
+                        .type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_KEY_POSITION_EVENT,
+                        .data = {.key_position_event = {
+                                     .position = position,
+                                     .pressed = false,
+                                 }}});
             }
         }
     }
+
+    if (slot->conn != NULL) {
+        bt_conn_unref(slot->conn);
+        slot->conn = NULL;
+    }
+    slot->state = PERIPHERAL_SLOT_STATE_OPEN;
 
     for (int i = 0; i < POSITION_STATE_DATA_LEN; i++) {
         slot->position_state[i] = 0U;
@@ -967,6 +977,7 @@ static void split_central_connected(struct bt_conn *conn, uint8_t conn_err) {
 static void split_central_disconnected(struct bt_conn *conn, uint8_t reason) {
     char addr[BT_ADDR_LE_STR_LEN];
     struct bt_conn_info info;
+    int source;
     int err;
 
     err = bt_conn_get_info(conn, &info);
@@ -984,20 +995,29 @@ static void split_central_disconnected(struct bt_conn *conn, uint8_t reason) {
 
     LOG_DBG("Disconnected: %s (reason %d)", addr, reason);
 
+    source = peripheral_slot_index_for_conn(conn);
+    if (source < 0) {
+        LOG_WRN("Failed to find peripheral slot for disconnected connection (%d)", source);
+    } else {
+        // This callback runs on the system workqueue, as does peripheral_event_work. Drain
+        // pending events first so direct disconnect cleanup cannot overtake them.
+        drain_peripheral_event_queue();
+
 #if IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
-    submit_peripheral_event(
-        conn, (struct zmk_split_transport_peripheral_event){
-                  .type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_BATTERY_EVENT,
-                  .data = {.battery_event = {
-                               .level = 0,
-                           }}});
+        dispatch_peripheral_event(
+            (uint8_t)source, (struct zmk_split_transport_peripheral_event){
+                                 .type = ZMK_SPLIT_TRANSPORT_PERIPHERAL_EVENT_TYPE_BATTERY_EVENT,
+                                 .data = {.battery_event = {
+                                              .level = 0,
+                                          }}});
 #endif // IS_ENABLED(CONFIG_ZMK_SPLIT_BLE_CENTRAL_BATTERY_LEVEL_FETCHING)
+    }
 
 #if IS_ENABLED(CONFIG_ZMK_INPUT_SPLIT)
     release_peripheral_input_subs(conn);
 #endif
 
-    err = release_peripheral_slot_for_conn(conn);
+    err = source < 0 ? source : release_peripheral_slot(source);
 
     if (err < 0) {
         LOG_WRN("Failed to release peripheral slot (%d)", err);
@@ -1290,6 +1310,25 @@ static const struct zmk_split_transport_central_api central_api = {
 
 ZMK_SPLIT_TRANSPORT_CENTRAL_REGISTER(bt_central, &central_api, CONFIG_ZMK_SPLIT_BLE_PRIORITY);
 
+static int dispatch_peripheral_event(uint8_t source,
+                                     struct zmk_split_transport_peripheral_event event) {
+    int err = zmk_split_transport_central_peripheral_event_handler(&bt_central, source, event);
+    if (err < 0) {
+        LOG_WRN("Failed to dispatch split peripheral event type %d from source %u (%d)", event.type,
+                source, err);
+    }
+
+    return err;
+}
+
+static void drain_peripheral_event_queue(void) {
+    struct peripheral_event_wrapper ev;
+    while (k_msgq_get(&peripheral_event_msgq, &ev, K_NO_WAIT) == 0) {
+        LOG_DBG("Trigger key position state change of type %d", ev.event.type);
+        dispatch_peripheral_event(ev.source, ev.event);
+    }
+}
+
 static void notify_transport_status(void) {
     if (transport_status_cb) {
         transport_status_cb(&bt_central, split_central_bt_get_status());
@@ -1306,10 +1345,4 @@ static int finish_init() {
     return transport_status_cb(&bt_central, split_central_bt_get_status());
 }
 
-void peripheral_event_work_callback(struct k_work *work) {
-    struct peripheral_event_wrapper ev;
-    while (k_msgq_get(&peripheral_event_msgq, &ev, K_NO_WAIT) == 0) {
-        LOG_DBG("Trigger key position state change of type %d", ev.event.type);
-        zmk_split_transport_central_peripheral_event_handler(&bt_central, ev.source, ev.event);
-    }
-}
+void peripheral_event_work_callback(struct k_work *work) { drain_peripheral_event_queue(); }

@@ -87,6 +87,13 @@ K_WORK_DEFINE(advertising_work, advertising_cb);
 static void connected(struct bt_conn *conn, uint8_t err) {
     is_connected = (err == 0);
 
+    if (is_connected) {
+        char addr[BT_ADDR_LE_STR_LEN];
+
+        bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
+        LOG_INF("Split central connected: %s", addr);
+    }
+
     raise_zmk_split_peripheral_status_changed(
         (struct zmk_split_peripheral_status_changed){.connected = is_connected});
 
@@ -108,7 +115,7 @@ static void disconnected(struct bt_conn *conn, uint8_t reason) {
 
     bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
 
-    LOG_DBG("Disconnected from %s (reason 0x%02x)", addr, reason);
+    LOG_INF("Split central disconnected: %s (reason 0x%02x)", addr, reason);
 
     is_connected = false;
 
@@ -134,7 +141,8 @@ static void le_param_updated(struct bt_conn *conn, uint16_t interval, uint16_t l
 
     bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
 
-    LOG_DBG("%s: interval %d latency %d timeout %d", addr, interval, latency, timeout);
+    LOG_INF("Split central params: %s interval %d latency %d timeout %d", addr, interval, latency,
+            timeout);
 }
 
 static struct bt_conn_cb conn_callbacks = {

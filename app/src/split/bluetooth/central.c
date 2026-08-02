@@ -822,8 +822,8 @@ static void split_central_process_connection(struct bt_conn *conn) {
 
     bt_conn_get_info(conn, &info);
 
-    LOG_DBG("New connection params: Interval: %d, Latency: %d, PHY: %d", info.le.interval,
-            info.le.latency, info.le.phy->rx_phy);
+    LOG_INF("Split peripheral params: interval %d latency %d timeout %d PHY %d",
+            info.le.interval, info.le.latency, info.le.timeout, info.le.phy->rx_phy);
 
     // Restart scanning if necessary.
     start_scanning();
@@ -989,7 +989,7 @@ static void split_central_connected(struct bt_conn *conn, uint8_t conn_err) {
         return;
     }
 
-    LOG_DBG("Connected: %s", addr);
+    LOG_INF("Split peripheral connected: %s", addr);
 
     confirm_peripheral_slot_conn(conn);
     split_central_process_connection(conn);
@@ -1015,7 +1015,7 @@ static void split_central_disconnected(struct bt_conn *conn, uint8_t reason) {
 
     bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
 
-    LOG_DBG("Disconnected: %s (reason %d)", addr, reason);
+    LOG_INF("Split peripheral disconnected: %s (reason 0x%02x)", addr, reason);
 
     source = peripheral_slot_index_for_conn(conn);
     if (source < 0) {

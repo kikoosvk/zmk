@@ -573,7 +573,7 @@ static void connected(struct bt_conn *conn, uint8_t err) {
         return;
     }
 
-    LOG_DBG("Connected %s", addr);
+    LOG_INF("Host connected: %s", addr);
 
     update_advertising();
 
@@ -587,16 +587,16 @@ static void disconnected(struct bt_conn *conn, uint8_t reason) {
     char addr[BT_ADDR_LE_STR_LEN];
     struct bt_conn_info info;
 
-    bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
-
-    LOG_INF("Disconnected from %s (reason 0x%02x)", addr, reason);
-
     bt_conn_get_info(conn, &info);
 
     if (info.role != BT_CONN_ROLE_PERIPHERAL) {
         LOG_DBG("SKIPPING FOR ROLE %d", info.role);
         return;
     }
+
+    bt_addr_le_to_str(bt_conn_get_dst(conn), addr, sizeof(addr));
+
+    LOG_INF("Host disconnected: %s (reason 0x%02x)", addr, reason);
 
     // We need to do this in a work callback, otherwise the advertising update will still see the
     // connection for a profile as active, and not start advertising yet.
